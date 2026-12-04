@@ -5,7 +5,7 @@ import { sendJobCompletedNotification } from '../../../lib/email/sendJobComplete
 
 /**
  * POST /api/email/job-completed
- * Body: { jobId: string, previousStatus?: string }
+ * Body: { jobId: string, previousStatus?: string, force?: boolean, attachPdf?: boolean }
  */
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -15,7 +15,7 @@ export default async function handler(req, res) {
   const session = await requireSession(req, res);
   if (!session) return;
 
-  const { jobId, previousStatus, force } = req.body || {};
+  const { jobId, previousStatus, force, attachPdf } = req.body || {};
   if (!jobId || typeof jobId !== 'string') {
     return res.status(400).json({ error: 'jobId is required' });
   }
@@ -33,6 +33,7 @@ export default async function handler(req, res) {
     jobId,
     previousStatus,
     force: force === true,
+    attachPdf: attachPdf === true,
     appOrigin: requestAppOrigin(req),
     req,
   });
@@ -51,5 +52,7 @@ export default async function handler(req, res) {
     reason: result.reason,
     error: result.error,
     messageId: result.messageId,
+    pdfAttached: result.pdfAttached === true,
+    pdfAttachSkipped: result.pdfAttachSkipped || undefined,
   });
 }

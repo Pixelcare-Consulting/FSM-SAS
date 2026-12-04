@@ -198,7 +198,24 @@ const ActivityTracker = () => {
                 }
                 return;
               }
-              throw new Error(`Session creation failed with status: ${response.status}`);
+              // Do not throw — Next.js dev overlay treats thrown errors as runtime
+              // crashes even when caught. Log + toast instead (SAP/session often 500).
+              console.error(
+                `❌ [ActivityTracker] Session creation failed with status: ${response.status}`
+              );
+              if (now - lastWarningTime.current > 5 * 60 * 1000) {
+                toast.error(
+                  'Failed to restore SAP session. Please refresh or sign in again.',
+                  {
+                    toastId: 'activity-tracker-session-restore-failed',
+                    duration: 8000,
+                    icon: '⚠️',
+                    position: 'top-right',
+                  }
+                );
+                lastWarningTime.current = now;
+              }
+              return;
             }
 
             const data = await response.json();
@@ -355,7 +372,23 @@ const ActivityTracker = () => {
             }
             return;
           }
-          throw new Error(`Session renewal failed with status: ${response.status}`);
+          // Avoid throw in Next.js dev (overlay); handle soft-fail below.
+          console.error(
+            `❌ [ActivityTracker] Session renewal failed with status: ${response.status}`
+          );
+          if (now - lastWarningTime.current > 5 * 60 * 1000) {
+            toast.error(
+              'Session renewal failed. Please save your work and refresh if needed.',
+              {
+                toastId: 'activity-tracker-session-renew-failed',
+                duration: 8000,
+                icon: '⚠️',
+                position: 'top-right',
+              }
+            );
+            lastWarningTime.current = now;
+          }
+          return;
         }
 
         const data = await response.json();

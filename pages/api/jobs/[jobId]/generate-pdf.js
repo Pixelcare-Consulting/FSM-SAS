@@ -116,11 +116,14 @@ function bufferToDataUrl(buffer, contentType) {
   return `data:${contentType};base64,${base64}`;
 }
 
-function sendPdfDownload(res, pdfBuffer, filename, { cached = false } = {}) {
+function sendPdfDownload(res, pdfBuffer, filename, { cached = false, storageWarning = '' } = {}) {
   res.setHeader('Content-Type', 'application/pdf');
   res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
   if (cached) {
     res.setHeader('X-PDF-Cached', 'true');
+  }
+  if (storageWarning) {
+    res.setHeader('X-PDF-Storage-Warning', storageWarning);
   }
   return res.status(200).send(pdfBuffer);
 }
@@ -694,16 +697,33 @@ export default async function handler(req, res) {
     const filename = `jobsheet-${jobNumber}-${timestamp}.pdf`;
     const filePath = `jobs/${jobId}/${filename}`;
 
-    // Upload PDF to Supabase storage with upsert to overwrite if exists
+    // Filename already includes a timestamp, so this is a new object.
+    // upsert:true makes Storage run INSERT ... RETURNING, which fails with
+    // "new row violates row-level security policy" when SELECT/UPDATE policies
+    // do not cover the object — even though the PDF bytes were already rendered.
     const { data: uploadData, error: uploadError } = await admin.storage
       .from('job_service_media')
       .upload(filePath, pdfBuffer, {
         contentType: 'application/pdf',
-        upsert: true // Overwrite if exists
+        upsert: false,
       });
 
     if (uploadError) {
       console.error('Storage upload error:', uploadError);
+      const storageWarning = String(uploadError.message || 'storage_upload_failed').slice(0, 180);
+      if (isDownloadMode) {
+        void writeAuditLogFromRequest(req, {
+          action: AUDIT_ACTIONS.JOB_PDF_GENERATE,
+          category: AUDIT_CATEGORIES.JOB,
+          entityType: 'job',
+          entityId: jobId,
+          entityLabel: jobData.job_number || jobId,
+          description: `Job PDF generated but not stored: ${storageWarning}`,
+          details: { filename, storageError: storageWarning },
+          status: AUDIT_STATUS.FAILURE,
+        });
+        return sendPdfDownload(res, pdfBuffer, filename, { storageWarning });
+      }
       throw uploadError;
     }
 

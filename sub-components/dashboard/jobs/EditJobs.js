@@ -21,11 +21,7 @@ import { getSupabaseClient } from "../../../lib/supabase/client";
 import { refreshTechnicianHoursForJobId } from "../../../lib/supabase/technicianHours";
 import { jobService, userService, customerService } from "../../../lib/supabase/database";
 import { emitJobStakeholderNotifications } from "../../../lib/notifications/jobStakeholderNotificationsClient";
-import {
-  emitJobAssignmentEmails,
-  emitJobCompletedEmail,
-} from "../../../lib/notifications/transactionalJobEmailClient";
-import { showJobCompletedEmailToast } from "../../../lib/email/jobEmailToastMessages";
+import { emitJobAssignmentEmails } from "../../../lib/notifications/transactionalJobEmailClient";
 import { fetchJobStatuses, getDefaultJobStatuses, formatJobStatusDisplayLabel } from "../../../utils/jobStatusSettings";
 import { findJobStatusEntry } from "../../../utils/jobStatusDefaults";
 import { clientAuditLog, buildAuditChanges } from "../../../utils/clientAuditLog";
@@ -3769,12 +3765,6 @@ const EditJobs = ({ initialJobData, jobId: jobIdProp }) => {
         resolveJobStatusForDb(initialJobData?.jobStatus, jobStatuses) ||
         initialJobData?.status ||
         '554';
-      const previousResolved =
-        resolveJobStatusForDb(initialJobData?.jobStatus, jobStatuses) ||
-        String(initialJobData?.status || '');
-      const wasComplete = mapJobStatusToAssignmentStatus(previousResolved) === 'COMPLETED';
-      const isNowComplete = mapJobStatusToAssignmentStatus(resolvedStatus) === 'COMPLETED';
-
       let description = normalizeRichTextHtml(formData.jobDescription || '');
       if (
         customerChanged &&
@@ -4307,13 +4297,8 @@ const EditJobs = ({ initialJobData, jobId: jobIdProp }) => {
         });
       }
 
-      if (isNowComplete && !wasComplete) {
-        const emailResult = await emitJobCompletedEmail({
-          jobId: jobIdProp,
-          previousStatus: previousResolved,
-        });
-        showJobCompletedEmailToast(toast, emailResult);
-      }
+      // Job completed customer email is sent only from Job Details → Generate PDF
+      // (with jobsheet attached). Do not auto-send on Edit Job status → Job Done.
 
       try {
         const rh = await refreshTechnicianHoursForJobId(supabase, jobIdProp);

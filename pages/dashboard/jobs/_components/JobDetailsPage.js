@@ -159,7 +159,12 @@ import {
 } from '../../../../lib/jobs/invalidateJobMutationCaches';
 import { queryKeys } from '../../../../lib/cache/queryKeys';
 import { emitJobCompletedEmail, emitSendTemplateEmail, emitDispatchEventEmail } from '../../../../lib/notifications/transactionalJobEmailClient';
-import { showJobCompletedEmailToast } from '../../../../lib/email/jobEmailToastMessages';
+import {
+  getJobCompletedEmailToast,
+  showJobCompletedEmailToast,
+} from '../../../../lib/email/jobEmailToastMessages';
+import { EMAIL_ADDRESS_RE } from '../../../../lib/email/emailConstants';
+import { isJobStatusCompleted } from '../../../../lib/jobs/isJobStatusCompleted';
 import { getTechnicianStatusLabel, getTechnicianStatusColor } from '../../../../lib/scheduler/technicianSchedulerUtils';
 import StatusBadge from '../../../../components/StatusBadge';
 import FollowUpLegend from '../../../../components/FollowUpLegend';
@@ -5336,7 +5341,110 @@ const JobDetails = () => {
     router.push(`/dashboard/jobs/edit-jobs/${jobId}`);
   };
 
-  // Handle PDF generation
+  const handleSendJobsheetEmail = async () => {
+    const currentJobId = jobUuid || job?.id;
+    if (!currentJobId || sendingCompletionEmail) return;
+
+    if (!isJobStatusCompleted(job?.status)) {
+      await Swal.fire({
+        icon: 'warning',
+        title: 'Job status required',
+        text: 'Please update the job status to Job Done before sending the email.',
+        confirmButtonText: 'OK',
+      });
+      return;
+    }
+
+    const customerEmail = String(job?.contact?.email || job?.customerEmail || '').trim();
+    if (!EMAIL_ADDRESS_RE.test(customerEmail)) {
+      await Swal.fire({
+        icon: 'warning',
+        title: 'Customer email is missing',
+        text: 'This job has no customer email. No email will be sent.',
+        confirmButtonText: 'OK',
+      });
+      return;
+    }
+
+    const supabase = getSupabaseClient();
+    const { data: pdfRows, error: pdfError } = await supabase
+      .from('job_media')
+      .select('id')
+      .eq('job_id', currentJobId)
+      .eq('media_type', 'pdf')
+      .is('deleted_at', null)
+      .limit(1);
+
+    if (pdfError) {
+      console.error('Error checking jobsheet PDF:', pdfError);
+      await Swal.fire({
+        icon: 'error',
+        title: 'Could not check PDF',
+        text: 'The jobsheet PDF could not be checked. Please try again.',
+        confirmButtonText: 'OK',
+      });
+      return;
+    }
+
+    if (!pdfRows?.length) {
+      await Swal.fire({
+        icon: 'warning',
+        title: 'PDF not yet generated',
+        text: 'Please generate the PDF first before sending the email.',
+        confirmButtonText: 'OK',
+      });
+      return;
+    }
+
+    setSendingCompletionEmail(true);
+    try {
+      const emailResult = await emitJobCompletedEmail({
+        jobId: currentJobId,
+        force: true,
+        attachPdf: true,
+      });
+      const { variant, message } = getJobCompletedEmailToast(emailResult, customerEmail);
+      if (emailResult?.ok && !emailResult?.skipped) {
+        const attachNote = emailResult.pdfAttached
+          ? ' The jobsheet PDF was attached.'
+          : emailResult.pdfAttachSkipped
+            ? ' (PDF could not be attached; email body was still sent.)'
+            : '';
+        await Swal.fire({
+          icon: 'success',
+          title: 'Email has been sent',
+          text: `The job completed email was sent to ${customerEmail}.${attachNote}`,
+          confirmButtonText: 'OK',
+        });
+      } else if (emailResult?.skipped && emailResult?.reason === 'already_sent') {
+        await Swal.fire({
+          icon: 'info',
+          title: 'Email already sent',
+          text: `A completion email was already sent to ${customerEmail}.`,
+          confirmButtonText: 'OK',
+        });
+      } else {
+        await Swal.fire({
+          icon: variant === 'warning' ? 'warning' : 'error',
+          title: 'Email not sent',
+          text: message || 'Failed to send the job completed email.',
+          confirmButtonText: 'OK',
+        });
+      }
+    } catch (emailErr) {
+      console.error('Error sending job completed email:', emailErr);
+      await Swal.fire({
+        icon: 'error',
+        title: 'Email not sent',
+        text: emailErr?.message || 'Failed to send the job completed email.',
+        confirmButtonText: 'OK',
+      });
+    } finally {
+      setSendingCompletionEmail(false);
+    }
+  };
+
+  // Handle PDF generation. Email is sent from the Send Email button.
   const handleGeneratePDF = async (forceRegenerate = false) => {
     const currentJobId = jobUuid || job?.id;
     if (!currentJobId) {
@@ -5344,12 +5452,20 @@ const JobDetails = () => {
       return;
     }
 
-    // PDF is available for all job statuses
-
     // Check if payment QR code is generated
     if (!job?.payment_qr_code_string || !job?.payment_qr_uen) {
       toast.error('Payment QR code must be generated before creating PDF. Please go to the Payment Confirmation section and generate the QR code first.', {
         duration: 5000,
+      });
+      return;
+    }
+
+    if (!isJobStatusCompleted(job?.status)) {
+      await Swal.fire({
+        icon: 'warning',
+        title: 'Job status required',
+        text: 'Please update the job status to Job Done before generating the PDF.',
+        confirmButtonText: 'OK',
       });
       return;
     }
@@ -5377,19 +5493,17 @@ const JobDetails = () => {
           ? await response.json()
           : { error: 'Failed to generate PDF' };
 
-        if (data.error && data.error.includes('Payment QR code')) {
-          toast.error(data.error, { duration: 5000 });
-        } else {
-          throw new Error(data.error || 'Failed to generate PDF');
-        }
+        toast.error(data.error || 'Failed to generate PDF', { duration: 5000 });
         return;
       }
 
       if (!contentType.includes('application/pdf')) {
-        throw new Error('Unexpected response when generating PDF');
+        toast.error('Unexpected response when generating PDF');
+        return;
       }
 
       const isCached = response.headers.get('X-PDF-Cached') === 'true';
+      const storageWarning = response.headers.get('X-PDF-Storage-Warning');
       const fallbackFilename = `jobsheet-${currentJobId}.pdf`;
       const filename = parsePdfFilenameFromHeader(
         response.headers.get('content-disposition'),
@@ -5404,6 +5518,14 @@ const JobDetails = () => {
         return;
       }
 
+      if (storageWarning) {
+        toast.error(
+          'PDF downloaded, but it could not be saved for the email attachment. Try Generate PDF again.',
+          { duration: 8000 }
+        );
+        return;
+      }
+
       if (saveResult.method === 'download') {
         toast.success(
           isCached
@@ -5411,14 +5533,13 @@ const JobDetails = () => {
             : 'PDF downloaded. In Firefox, use Properties → Unblock if Explorer preview is blocked.',
           { duration: 6000 }
         );
-        return;
+      } else {
+        toast.success(
+          isCached
+            ? 'Existing PDF saved. Explorer preview should work without Unblock.'
+            : 'PDF saved. Explorer preview should work without Unblock.'
+        );
       }
-
-      toast.success(
-        isCached
-          ? 'Existing PDF saved. Explorer preview should work without Unblock.'
-          : 'PDF saved. Explorer preview should work without Unblock.'
-      );
     } catch (error) {
       console.error('Error generating PDF:', error);
       toast.error(error.message || 'Failed to generate PDF. Please try again.');
@@ -5728,6 +5849,29 @@ const JobDetails = () => {
                     <FaPencilAlt size={16} />
                     Edit Job
                   </Button>
+
+                  <Button
+                    variant="light"
+                    className="d-flex align-items-center gap-2"
+                    style={{
+                      padding: "0.5rem 1rem",
+                      boxShadow: "0 2px 4px rgba(0,0,0,0.1)",
+                    }}
+                    onClick={handleSendJobsheetEmail}
+                    disabled={sendingCompletionEmail || !jobId}
+                  >
+                    {sendingCompletionEmail ? (
+                      <>
+                        <span className="spinner-border spinner-border-sm me-2" />
+                        Sending...
+                      </>
+                    ) : (
+                      <>
+                        <Envelope size={16} />
+                        Send Email
+                      </>
+                    )}
+                  </Button>
                 </div>
               </div>
             </div>
@@ -5890,7 +6034,7 @@ const JobDetails = () => {
                                     <button
                                       type="button"
                                       className={styles.actionIcon}
-                                      onClick={() => setShowSendCompletionEmailConfirm(true)}
+                                      onClick={handleSendJobsheetEmail}
                                       disabled={sendingCompletionEmail}
                                       aria-label="Send email"
                                       title="Send email"
